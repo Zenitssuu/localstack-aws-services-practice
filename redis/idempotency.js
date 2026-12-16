@@ -62,4 +62,20 @@ async function releaseOrder(orderId, token) {
     });
 }
 
-module.exports = { claimOrder, completeOrder, releaseOrder };
+async function renewOrderLock(orderId, token) {
+    const lockKey = `order:${orderId}:lock`;
+
+    const script = `
+        if redis.call("GET", KEYS[1]) == ARGV[1] then
+            return redis.call("EXPIRE", KEYS[1], ARGV[2])
+        end
+        return 0
+    `;
+
+    return await redis.eval(script, {
+        keys: [lockKey],
+        arguments: [token, "60"]
+    });
+}
+
+module.exports = { claimOrder, completeOrder, releaseOrder, renewOrderLock };

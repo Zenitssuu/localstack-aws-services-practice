@@ -9,6 +9,7 @@ const {
   claimOrder,
   completeOrder,
   releaseOrder,
+  renewOrderLock,
 } = require("../redis/idempotency");
 
 const QUEUE_URL =
@@ -21,6 +22,38 @@ process.on("SIGINT", () => {
   running = false;
 });
 
+function startHeartbeat(orderId, token) {
+  let lockLost = false;
+  let renewing = false;
+
+  const interval = setInterval(async () => {
+    if (renewing || lockLost) return;
+
+    renewing = true;
+
+    try {
+      const renewed = await renewOrderLock(orderId, token);
+
+      if (renewed !== 1) {
+        lockLost = true;
+        console.error(`Lost lock for order ${orderId}`);
+        clearInterval(interval);
+      } else {
+        console.log(`Lock renewed for order ${orderId}`);
+      }
+    } catch (error) {
+      console.error(`Lock renewal failed for order ${orderId}:`, error);
+    } finally {
+      renewing = false;
+    }
+  }, 20_000);
+
+  return {
+    stop: () => clearInterval(interval),
+    isLockLost: () => lockLost,
+  };
+}
+
 async function consume() {
   await connectRedis();
   console.log("Inventory consumer started...");
@@ -32,7 +65,7 @@ async function consume() {
           QueueUrl: QUEUE_URL,
           MaxNumberOfMessages: 10,
           WaitTimeSeconds: 20,
-        })
+        }),
       );
 
       console.log("Batch size:", response.Messages?.length || 0);
@@ -46,19 +79,26 @@ async function consume() {
           if (claim.status === "COMPLETED") {
             console.log(`Order ${order.orderId} already completed. Skipping.`);
           } else if (claim.status === "PROCESSING") {
-            console.log(`Order ${order.orderId} is being processed. Retrying later.`);
+            console.log(
+              `Order ${order.orderId} is being processed. Retrying later.`,
+            );
             continue;
           } else if (claim.status === "ACQUIRED") {
+            const heartbeat = startHeartbeat(order.orderId, claim.token);
+
             try {
               console.log("Processing order:", order.orderId);
               console.log(`Checking stock for ${order.product}`);
 
               // Simulated inventory operation goes here.
 
-              const completed = await completeOrder(
-                order.orderId,
-                claim.token
-              );
+              if (heartbeat.isLockLost()) {
+                throw new Error(
+                  "Lock ownership lost. Aborting order processing.",
+                );
+              }
+
+              const completed = await completeOrder(order.orderId, claim.token);
 
               if (completed !== 1) {
                 throw new Error("Lost lock before completing order");
@@ -68,6 +108,8 @@ async function consume() {
             } catch (error) {
               await releaseOrder(order.orderId, claim.token);
               throw error;
+            } finally {
+              heartbeat.stop();
             }
           }
 
@@ -76,7 +118,7 @@ async function consume() {
             new DeleteMessageCommand({
               QueueUrl: QUEUE_URL,
               ReceiptHandle: message.ReceiptHandle,
-            })
+            }),
           );
 
           console.log("Message deleted");
